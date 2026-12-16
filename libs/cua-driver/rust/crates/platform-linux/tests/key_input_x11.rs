@@ -1003,3 +1003,77 @@ fn xsendevent_text_batches_deliver_every_key_in_order() -> Result<()> {
     let events = keyboard_events(&conn, text.chars().count() * 2)?;
     assert_typed(&conn, &events, text)
 }
+
+/// A viewer user holds Shift, types "/" (Shift+7 on a German keyboard, so the
+/// viewer sends the text) with Caps Lock on, then Shift-clicks: the guest
+/// types "/a" with neither the held Shift nor Caps Lock, and holds Shift and
+/// has Caps Lock on again after it.
+#[test]
+#[ignore = "requires an isolated X11 display with XTEST"]
+fn interactive_text_ignores_held_modifiers_and_caps_lock_and_restores_them() -> Result<()> {
+    use cua_driver_core::interactive_input::{
+        InteractiveDeliveryMode, InteractiveInputBatch, InteractiveInputEvent, KeyState,
+    };
+    use platform_linux::input::interactive::{InteractiveInputConfig, InteractiveInputSession};
+
+    let (conn, screen) = connect()?;
+    let root = conn.setup().roots[screen].root;
+    focused_input_window(&conn, screen)?;
+    let session = InteractiveInputSession::open(InteractiveInputConfig {
+        window: None,
+        region: Some((0, 0, 200, 100)),
+        delivery_mode: InteractiveDeliveryMode::PersistentForeground,
+    })?;
+    let key = |key: &str, state| InteractiveInputEvent::Key {
+        key: key.into(),
+        state,
+        modifiers: vec![],
+        repeat: false,
+    };
+    let dispatch = |events| {
+        session.dispatch(&InteractiveInputBatch {
+            first_sequence: 1,
+            events,
+        })
+    };
+    dispatch(vec![
+        key("capslock", KeyState::Down),
+        key("capslock", KeyState::Up),
+        key("shift", KeyState::Down),
+        InteractiveInputEvent::TextCommit { text: "/a".into() },
+    ])?;
+    // Caps Lock tap, Shift down; then Shift up, Caps Lock off, "/" and "a",
+    // Caps Lock on, Shift down again.
+    let events = keyboard_events(&conn, 13)?;
+    let mut typed = 0;
+    for (pressed, event) in &events {
+        let keysyms = conn.get_keyboard_mapping(event.detail, 1)?.reply()?.keysyms;
+        if *pressed && (keysyms.contains(&0x2f) || keysyms.contains(&0x61)) {
+            typed += 1;
+            assert!(
+                !event.state.intersects(KeyButMask::SHIFT | KeyButMask::LOCK),
+                "typed keycode {} under {:?}",
+                event.detail,
+                event.state
+            );
+        }
+    }
+    assert_eq!(typed, 2);
+    let mask = conn.query_pointer(root)?.reply()?.mask;
+    assert!(
+        mask.contains(KeyButMask::SHIFT | KeyButMask::LOCK),
+        "{mask:?}"
+    );
+
+    dispatch(vec![
+        key("shift", KeyState::Up),
+        key("capslock", KeyState::Down),
+        key("capslock", KeyState::Up),
+    ])?;
+    let mask = conn.query_pointer(root)?.reply()?.mask;
+    assert!(
+        !mask.intersects(KeyButMask::SHIFT | KeyButMask::LOCK),
+        "{mask:?}"
+    );
+    Ok(())
+}

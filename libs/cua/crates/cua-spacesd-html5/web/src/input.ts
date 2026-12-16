@@ -12,7 +12,9 @@
  * that are not text (Enter, arrows, F-keys, ...) and shortcuts (anything
  * with Ctrl, Cmd or Alt) are sent as key events. Shortcut letters and
  * digits come from the physical key (`KeyboardEvent.code`), so Ctrl+C is
- * Ctrl+C on a Cyrillic or AZERTY layout too. AltGr is text, not a shortcut.
+ * Ctrl+C on a Cyrillic or AZERTY layout too. AltGr is text, not a shortcut,
+ * and so is a Mac's Option with a key that types a character. Caps Lock stays
+ * on the host: text carries its case.
  *
  * Pointer. Mouse and pen map 1:1. Touch: tap clicks, a long press is a
  * right click, two fingers scroll, one-finger drag drags.
@@ -58,7 +60,6 @@ const NAMED = new Set([
   "PageUp",
   "PageDown",
   "Insert",
-  "CapsLock",
   "Shift",
   "Control",
   "Alt",
@@ -74,8 +75,15 @@ const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph"]);
 
 /** Options for mapping one key event. */
 export interface KeyMapOptions {
-  /** Send the host's Cmd as Ctrl (a Mac viewing a Linux or Windows guest). */
+  /** Send the host's Cmd as Ctrl (a Mac viewing a Linux or Windows guest).
+   * A Mac's editing keys then move and delete as on a Mac (`macEdit`). */
   metaAsControl: boolean;
+  /** The host is a Mac: Option types characters (Option+L is "@" on a German
+   * layout), so Option is Alt only with keys that are not text. */
+  mac?: boolean;
+  /** The guest holds Super (the right Cmd pressed alone): Cmd keys go as they
+   * are, not as a Mac's edits. */
+  superHeld?: boolean;
 }
 
 function isAltGraph(event: KeyLike): boolean {
@@ -93,6 +101,39 @@ export function shortcutKey(event: KeyLike): string {
   return event.key.length === 1 ? event.key.toLowerCase() : event.key.toLowerCase();
 }
 
+/**
+ * A Mac's editing key as a Linux or Windows guest takes it: Option+Left is a
+ * word left (Ctrl+Left there, Back in a browser as Alt+Left), Cmd+Left the
+ * line's start. Each deletes a selection, as on a Mac. Null for other keys and
+ * for shortcuts of their own, such as Cmd+Shift+Delete.
+ */
+export function macEdit(event: KeyLike): { key: string; modifiers: InputModifier[] } | null {
+  const shift: InputModifier[] = event.shiftKey ? ["shift"] : [];
+  if (event.altKey && !event.metaKey && !event.ctrlKey) {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      return { key: event.key.toLowerCase(), modifiers: [...shift, "control"] };
+    }
+    if ((event.key === "Backspace" || event.key === "Delete") && !event.shiftKey) {
+      return { key: event.key.toLowerCase(), modifiers: ["control"] };
+    }
+  }
+  if (event.metaKey && !event.altKey && !event.ctrlKey) {
+    switch (event.key) {
+      case "ArrowLeft":
+        return { key: "home", modifiers: shift };
+      case "ArrowRight":
+        return { key: "end", modifiers: shift };
+      case "ArrowUp":
+        return { key: "home", modifiers: [...shift, "control"] };
+      case "ArrowDown":
+        return { key: "end", modifiers: [...shift, "control"] };
+      case "Backspace":
+        return { key: "backspace", modifiers: ["shift", "control"] };
+    }
+  }
+  return null;
+}
+
 function wireModifiers(event: KeyLike, options: KeyMapOptions): InputModifier[] {
   const out = modifiersOf(event);
   if (!options.metaAsControl) return out;
@@ -106,15 +147,20 @@ function wireModifiers(event: KeyLike, options: KeyMapOptions): InputModifier[] 
 export function mapKey(event: KeyLike, state: "down" | "up", options: KeyMapOptions): InteractiveInputEvent | null {
   if (event.isComposing || event.keyCode === 229) return null; // IME owns it
   if (event.key === "Dead" || event.key === "Unidentified" || event.key === "Process") return null;
-  if (event.key === "AltGraph") return null;
-  const altGraph = isAltGraph(event);
-  const shortcut = !altGraph && (event.ctrlKey || event.metaKey || event.altKey);
+  if (event.key === "AltGraph" || event.key === "CapsLock") return null;
+  // A Mac's Option alone is no key in the guest: with a character it is text,
+  // with other keys their `option` modifier.
+  if (options.mac && event.key === "Alt") return null;
+  const optionText = options.mac && !event.ctrlKey && !event.metaKey;
+  const shortcut = !isAltGraph(event) && (event.ctrlKey || event.metaKey || (event.altKey && !optionText));
   if (MODIFIER_KEYS.has(event.key)) {
     let key = event.key.toLowerCase();
     if (options.metaAsControl && key === "meta") key = "control";
     return { kind: "key", key, state, modifiers: [], repeat: state === "down" && event.repeat };
   }
   if (NAMED.has(event.key) || /^F([1-9]|1[0-9]|2[0-4])$/.test(event.key)) {
+    const edit = options.metaAsControl && !options.superHeld ? macEdit(event) : null;
+    if (edit) return { kind: "key", ...edit, state, repeat: state === "down" && event.repeat };
     return {
       kind: "key",
       key: event.key.toLowerCase(),
@@ -144,8 +190,9 @@ export function mapBeforeInput(inputType: string, data: string | null): Interact
   switch (inputType) {
     case "insertText":
     case "insertReplacementText":
-    case "insertFromComposition":
       return data ? [{ kind: "text_commit", text: data }] : [];
+    case "insertFromComposition":
+      return []; // `compositionend` sends a composition, once
     case "insertLineBreak":
     case "insertParagraph":
       return key("enter");
@@ -267,7 +314,9 @@ export class InputController {
   /** The key options, with ⌘ as Super while the right ⌘ is held alone. */
   private keyOptions(asSuper: boolean): KeyMapOptions {
     const options = this.options.keyOptions();
-    return asSuper ? { ...options, metaAsControl: false } : options;
+    if (asSuper) return { ...options, metaAsControl: false };
+    const superHeld = [...this.heldKeys.values()].some((held) => held.kind === "key" && held.key === "meta");
+    return superHeld ? { ...options, superHeld } : options;
   }
 
   private point(event: { clientX: number; clientY: number }) {
@@ -292,9 +341,26 @@ export class InputController {
         return;
       }
       event.preventDefault();
-      if (mapped.kind === "key") this.heldKeys.set(event.code || mapped.key, mapped);
+      if (mapped.kind !== "key") return this.send(mapped);
+      const id = event.code || mapped.key;
+      // A key held before a modifier came now maps to another (Left, then
+      // Cmd+Left: Home): let go of its earlier press, whose key-up a Mac
+      // never fires while Cmd is down.
+      const earlier = this.heldKeys.get(id);
+      if (earlier?.kind === "key" && (earlier.key !== mapped.key || `${earlier.modifiers}` !== `${mapped.modifiers}`)) {
+        this.heldKeys.delete(id);
+        this.send({ ...earlier, state: "up", repeat: false });
+      }
+      if (event.metaKey && mapped.modifiers.length === 0 && !MODIFIER_KEYS.has(event.key)) {
+        // Cmd made it a key without modifiers (Cmd+Left: Home), which the
+        // guest would hold until a key-up that never comes: press it whole.
+        this.send(mapped);
+        this.send({ ...mapped, state: "up", repeat: false });
+        return;
+      }
+      this.heldKeys.set(id, mapped);
       this.send(mapped);
-      if (mapped.kind === "key" && (mapped.key === "c" || mapped.key === "x") && mapped.modifiers.length > 0) {
+      if ((mapped.key === "c" || mapped.key === "x") && mapped.modifiers.length > 0) {
         this.options.onCopyShortcut?.();
       }
     });
@@ -325,12 +391,15 @@ export class InputController {
       if (data) this.send({ kind: "text_commit", text: data });
       textarea.value = "";
     });
-    this.on(textarea, "input", () => {
-      // Anything that slipped past beforeinput (old engines).
-      if (!textarea.value || (textarea as unknown as { isComposing?: boolean }).isComposing) return;
+    this.on(textarea, "input", (event) => {
+      // A composition's text stays in the box while the IME edits it, and
+      // `compositionend` sends it.
+      const input = event as InputEvent;
+      if (input.isComposing) return;
       const text = textarea.value;
       textarea.value = "";
-      this.send({ kind: "text_commit", text });
+      // Anything else that slipped past beforeinput (old engines).
+      if (text && !input.inputType?.includes("Composition")) this.send({ kind: "text_commit", text });
     });
     this.on(textarea, "paste", (event) => {
       event.preventDefault();

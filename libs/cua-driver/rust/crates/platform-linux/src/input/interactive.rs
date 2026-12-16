@@ -222,11 +222,24 @@ impl InteractiveInputSession {
     ) -> Result<(), TargetedInputError> {
         match event {
             InteractiveInputEvent::TextCommit { text } => {
-                if self.is_foreground() {
-                    x::type_xtest(&state.conn, state.root, &state.keymap, text)
-                } else {
-                    super::send_type_text(u64::from(self.window()?), text).map_err(x::failed)
+                if !self.is_foreground() {
+                    return super::send_type_text(u64::from(self.window()?), text)
+                        .map_err(x::failed);
                 }
+                // Each character is typed with the Shift it needs on the
+                // guest's layout. A modifier this session holds (the viewer's
+                // Shift, a Windows AltGr's Ctrl) would change or drop it, so it
+                // is let go for the text and held again after it, like
+                // `xdotool type --clearmodifiers` (and the macOS session, which
+                // types text with no flags): a Shift-click after it still
+                // extends the selection.
+                let held = held_modifiers(state);
+                x::release_keys(&state.conn, state.root, &held)?;
+                let typed = x::type_xtest(&state.conn, state.root, &state.keymap, text);
+                for &code in &held {
+                    x::fake_key(&state.conn, true, code, state.root)?;
+                }
+                typed
             }
             InteractiveInputEvent::Key {
                 key,
@@ -396,6 +409,17 @@ impl Drop for InteractiveInputSession {
     fn drop(&mut self) {
         self.release_all();
     }
+}
+
+/// The keycodes of the modifier keys this session holds down.
+fn held_modifiers(state: &State) -> Vec<u8> {
+    state
+        .held_keys
+        .iter()
+        .filter(|key| x::modifier_keysym(key).is_some())
+        .filter_map(|key| x::key_code(&state.keymap, key).ok())
+        .map(|(code, _)| code)
+        .collect()
 }
 
 fn modifier_names(modifiers: &[Modifier]) -> Vec<String> {

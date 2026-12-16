@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { InteractiveInputEvent } from "./core/mediaWire";
-import { chord, InputController, mapBeforeInput, mapKey, shortcutKey, type KeyLike } from "./input";
+import { chord, InputController, mapBeforeInput, mapKey, shortcutKey, type KeyLike, type KeyMapOptions } from "./input";
 
 const key = (over: Partial<KeyLike>): KeyLike => ({
   key: "a",
@@ -17,6 +17,17 @@ const key = (over: Partial<KeyLike>): KeyLike => ({
   ...over,
 });
 const opts = { metaAsControl: false };
+const mac = { metaAsControl: true, mac: true };
+
+/** A controller on a detached surface, and what it sent, as `shift+a:down` or `text é`. */
+function controller(keyOptions: KeyMapOptions) {
+  const surface = document.createElement("div");
+  const sent: InteractiveInputEvent[] = [];
+  const input = new InputController({ surface, screen: () => surface, emit: (e) => sent.push(e), keyOptions: () => keyOptions });
+  const press = (type: string, init: KeyboardEventInit) => input.textarea.dispatchEvent(new KeyboardEvent(type, { cancelable: true, ...init }));
+  const wire = () => sent.map((e) => (e.kind === "key" ? `${[...e.modifiers, e.key].join("+")}:${e.state}` : e.kind === "text_commit" ? `text ${e.text}` : e.kind));
+  return { input, sent, press, wire };
+}
 
 describe("keyboard mapping", () => {
   it("leaves printable text to the input event", () => {
@@ -131,11 +142,107 @@ describe("keyboard mapping", () => {
     expect(mapKey(key({ key: "Dead", code: "Quote" }), "down", opts)).toBeNull();
   });
 
+  it("types what a Mac's Option types, and keeps Option as Alt where it is not text", () => {
+    // Option+L is "@" on a German Mac keyboard; Option alone is no key in the guest.
+    expect(mapKey(key({ key: "@", code: "KeyL", altKey: true }), "down", mac)).toBeNull();
+    expect(mapKey(key({ key: "\\", code: "Digit7", altKey: true, shiftKey: true }), "down", mac)).toBeNull();
+    expect(mapKey(key({ key: "Alt", code: "AltLeft", altKey: true }), "down", mac)).toBeNull();
+    expect(mapKey(key({ key: "ˆ", code: "KeyI", altKey: true, metaKey: true }), "down", mac)).toMatchObject({ key: "i", modifiers: ["option", "control"] });
+    expect(mapKey(key({ key: "F4", code: "F4", altKey: true }), "down", mac)).toMatchObject({ key: "f4", modifiers: ["option"] });
+    // Elsewhere Alt+F is a shortcut.
+    expect(mapKey(key({ key: "f", code: "KeyF", altKey: true }), "down", opts)).toMatchObject({ key: "f", modifiers: ["option"] });
+  });
+
+  it("keeps Caps Lock on the host: text carries its case", () => {
+    expect(mapKey(key({ key: "CapsLock", code: "CapsLock" }), "down", opts)).toBeNull();
+    expect(mapKey(key({ key: "CapsLock", code: "CapsLock" }), "up", mac)).toBeNull();
+  });
+
+  it("sends a composition once, when it ends, and leaves its text to the IME until then", () => {
+    const { input, press, wire } = controller(mac);
+    const box = input.textarea;
+    const inputEvent = (type: string, inputType: string, data: string, isComposing: boolean) =>
+      box.dispatchEvent(new InputEvent(type, { cancelable: true, inputType, data, isComposing }));
+    press("keydown", { key: "Dead", code: "Equal" });
+    inputEvent("beforeinput", "insertCompositionText", "´", true);
+    box.value = "´";
+    inputEvent("input", "insertCompositionText", "´", true);
+    expect(box.value).toBe("´");
+    press("keydown", { key: "e", code: "KeyE", isComposing: true });
+    box.dispatchEvent(new CompositionEvent("compositionend", { data: "é" }));
+    // An engine that also commits it through `insertFromComposition`.
+    inputEvent("beforeinput", "insertFromComposition", "é", false);
+    box.value = "é";
+    inputEvent("input", "insertFromComposition", "é", false);
+    expect(wire()).toEqual(["text é"]);
+    expect(box.value).toBe("");
+    input.dispose();
+  });
+
+  it("moves and deletes as a Mac does while Cmd goes as Ctrl, and leaves other keys alone", () => {
+    const { input, press, wire } = controller(mac);
+    const tap = (init: KeyboardEventInit) => {
+      press("keydown", init);
+      press("keyup", init);
+    };
+    tap({ key: "ArrowLeft", code: "ArrowLeft", altKey: true });
+    tap({ key: "ArrowRight", code: "ArrowRight", altKey: true, shiftKey: true });
+    tap({ key: "Backspace", code: "Backspace", altKey: true });
+    tap({ key: "Backspace", code: "Backspace", altKey: true, shiftKey: true });
+    press("keydown", { key: "Meta", code: "MetaLeft", metaKey: true });
+    // A Mac fires no key-up for a key let go while Cmd is down.
+    press("keydown", { key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
+    press("keydown", { key: "ArrowDown", code: "ArrowDown", metaKey: true, shiftKey: true });
+    press("keydown", { key: "Backspace", code: "Backspace", metaKey: true });
+    press("keydown", { key: "Delete", code: "Delete", metaKey: true, shiftKey: true });
+    press("keyup", { key: "Meta", code: "MetaLeft" });
+    expect(wire()).toEqual([
+      "control+arrowleft:down",
+      "control+arrowleft:up",
+      "shift+control+arrowright:down",
+      "shift+control+arrowright:up",
+      "control+backspace:down",
+      "control+backspace:up",
+      "shift+option+backspace:down",
+      "shift+option+backspace:up",
+      "control:down",
+      "home:down",
+      "home:up",
+      "shift+control+end:down",
+      "shift+control+backspace:down",
+      "shift+control+delete:down",
+      "control:up",
+    ]);
+    input.dispose();
+    // The right Cmd alone is Super, and so it stays with the left Cmd added: Cmd keys go as they are.
+    const right = controller(mac);
+    right.press("keydown", { key: "Meta", code: "MetaRight", metaKey: true });
+    right.press("keydown", { key: "ArrowLeft", code: "ArrowLeft", metaKey: true });
+    right.press("keydown", { key: "Meta", code: "MetaLeft", metaKey: true });
+    right.press("keydown", { key: "ArrowLeft", code: "ArrowLeft", metaKey: true, repeat: true });
+    expect(right.wire()).toEqual(["meta:down", "command+arrowleft:down", "control:down", "command+arrowleft:up", "control+arrowleft:down"]);
+    right.input.dispose();
+    // A Mac viewing a Mac keeps Option and Cmd.
+    expect(mapKey(key({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }), "down", { metaAsControl: false, mac: true })).toMatchObject({ key: "arrowleft", modifiers: ["option"] });
+  });
+
+  it("lets go of a held key that a modifier turned into another", () => {
+    // Left held, Cmd added while it repeats, Left let go under Cmd (no key-up comes).
+    const { input, press, wire } = controller(mac);
+    press("keydown", { key: "ArrowLeft", code: "ArrowLeft" });
+    press("keydown", { key: "Meta", code: "MetaLeft", metaKey: true });
+    press("keydown", { key: "ArrowLeft", code: "ArrowLeft", metaKey: true, repeat: true });
+    press("keyup", { key: "Meta", code: "MetaLeft" });
+    expect(wire()).toEqual(["arrowleft:down", "control:down", "arrowleft:up", "home:down", "home:up", "control:up"]);
+    input.dispose();
+  });
+
   it("maps soft keyboard input", () => {
     expect(mapBeforeInput("insertText", "hé")).toEqual([{ kind: "text_commit", text: "hé" }]);
     expect(mapBeforeInput("insertLineBreak", null).map((e) => (e.kind === "key" ? `${e.key}:${e.state}` : ""))).toEqual(["enter:down", "enter:up"]);
     expect(mapBeforeInput("deleteContentBackward", null)[0]).toMatchObject({ key: "backspace" });
     expect(mapBeforeInput("formatBold", null)).toEqual([]);
+    expect(mapBeforeInput("insertFromComposition", "é")).toEqual([]);
   });
 
   it("builds chords that release in reverse", () => {

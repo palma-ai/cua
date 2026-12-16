@@ -654,13 +654,23 @@ pub(crate) fn tap(
 
 /// Commit composed text through XTest into the focused window. Characters
 /// missing from the keyboard map borrow a spare keycode, so non-Latin text is
-/// committed rather than silently skipped.
+/// committed rather than silently skipped. The text carries its own case, so
+/// Caps Lock is off while it is typed and on again after it.
 pub(crate) fn type_xtest(
     conn: &RustConnection,
     root: Window,
     keymap: &KeyboardMap,
     text: &str,
 ) -> Result<(), TargetedInputError> {
+    let modmap = conn
+        .get_modifier_mapping()
+        .map_err(failed)?
+        .reply()
+        .map_err(failed)?;
+    let kpm = modmap.keycodes_per_modifier() as usize;
+    let _caps_lock =
+        super::CapsLockOff::engage(conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))
+            .map_err(failed)?;
     let guards = super::type_text_with_preflight(
         text,
         &keymap.mapping,

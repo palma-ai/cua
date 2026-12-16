@@ -39,6 +39,8 @@ interface ViewerState {
 
 const RESIZE_DEBOUNCE_MS = 400;
 
+const macHost = (): boolean => /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -265,7 +267,7 @@ export class Viewer {
         surface: this.stage,
         screen: () => this.canvas,
         emit: (event) => session.queueInput(event),
-        keyOptions: () => ({ metaAsControl: this.metaAsControl() }),
+        keyOptions: () => ({ metaAsControl: this.metaAsControl(), mac: macHost() }),
         onPaste: (event) => (this.state.clipboard ? this.clipboard?.fromPasteEvent(event) : undefined),
         onCopyShortcut: () => this.clipboard?.soon(),
         onAction: (event) => this.recorder?.add(event),
@@ -276,8 +278,7 @@ export class Viewer {
   }
 
   private metaAsControl(): boolean {
-    const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-    return mac && this.guestOs !== OsFamily.MACOS && this.api.endpoint.params.get("meta") !== "meta";
+    return macHost() && this.guestOs !== OsFamily.MACOS && this.api.endpoint.params.get("meta") !== "meta";
   }
 
   // ---------------------------------------------------------------- audio
