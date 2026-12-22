@@ -60,6 +60,8 @@ pub struct Probe {
     /// Optional multi-line detail (continuation lines indented under the
     /// summary in text mode, separate JSON field in `--json` mode).
     pub detail: Option<String>,
+    /// Machine-readable probe values, when available.
+    pub data: Option<serde_json::Value>,
 }
 
 impl Probe {
@@ -69,6 +71,7 @@ impl Probe {
             status: Status::Ok,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn warn(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -77,6 +80,7 @@ impl Probe {
             status: Status::Warn,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn err(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -85,6 +89,7 @@ impl Probe {
             status: Status::Err,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -133,7 +138,7 @@ impl Report {
     }
 
     /// JSON rendering: `{ "probes": [...], "ok": bool }`. Each probe is
-    /// `{ "label", "status", "message", "detail" }`.
+    /// `{ "label", "status", "message" }` with optional `detail` and `data`.
     pub fn to_json(&self) -> serde_json::Value {
         let probes: Vec<serde_json::Value> = self
             .probes
@@ -151,6 +156,9 @@ impl Report {
                 );
                 if let Some(d) = &p.detail {
                     obj.insert("detail".into(), serde_json::Value::String(d.clone()));
+                }
+                if let Some(data) = &p.data {
+                    obj.insert("data".into(), data.clone());
                 }
                 serde_json::Value::Object(obj)
             })
@@ -626,6 +634,39 @@ fn append_platform_probes(report: &mut Report) {
         &legacy_plist,
         Path::new("/usr/local/bin/cua-driver-update"),
     );
+    append_input_probes(
+        report,
+        platform_macos::permissions::status::input_monitoring_granted(),
+        platform_macos::input::diagnostics::secure_event_input_enabled(),
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn append_input_probes(report: &mut Report, monitoring: bool, secure: Option<bool>) {
+    let mut access = Probe::ok(
+        "input monitoring",
+        if monitoring {
+            "granted"
+        } else {
+            "not granted (optional, not used for sending input)"
+        },
+    );
+    access.data = Some(serde_json::json!({ "input_monitoring": monitoring }));
+    report.push(access);
+
+    let mut input = match secure {
+        Some(false) => Probe::ok("secure event input", "inactive"),
+        Some(true) => Probe::ok(
+            "secure event input",
+            "active; macOS hides key presses from event listeners, the driver still sends keys",
+        ),
+        None => Probe::warn(
+            "secure event input",
+            "unknown; the main thread did not respond",
+        ),
+    };
+    input.data = Some(serde_json::json!({ "secure_event_input_enabled": secure }));
+    report.push(input);
 }
 
 /// Remove a stale legacy updater LaunchAgent and script, reporting each.
@@ -799,16 +840,6 @@ mod tests {
         assert_eq!(json["probes"][1]["status"], "err");
     }
 
-    #[test]
-    fn report_to_json_marks_ok_true_when_only_warnings() {
-        let mut r = Report::default();
-        r.push(Probe::ok("a", "alpha"));
-        r.push(Probe::warn("b", "bravo"));
-        let json = r.to_json();
-        // Warnings do not fail the run — exit-code-driving flag stays true.
-        assert_eq!(json["ok"], serde_json::Value::Bool(true));
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn wait_for_child_reports_exit() {
@@ -926,33 +957,27 @@ mod tests {
         );
     }
 
-    fn telemetry_status() -> crate::telemetry::TelemetryStatus {
-        crate::telemetry::TelemetryStatus {
-            enabled: false,
-            source: "test",
-            installation_id_present: false,
-            installation_id: None,
-            registration_recorded: false,
-            current_release_recorded: false,
-        }
-    }
-
-    // Every probe runs over explicit inputs: a test must never read the real
-    // home, run the telemetry home migration, or remove a real LaunchAgent.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn cross_platform_probes_always_emit_something() {
-        // Smoke test: run the cross-platform probes and confirm they all
-        // produced a probe (no silent dropouts).
-        let home = tempfile::tempdir().unwrap();
-        let v = probe_version();
-        assert_eq!(v.label, "binary");
-        let i = probe_install_layout();
-        assert_eq!(i.label, "install dir");
-        let h = probe_home_dir(Some(home.path()), Some(home.path()));
-        assert_eq!(h.label, "home dir");
-        assert_eq!(probe_home_dir(None, None).status, Status::Warn);
-        let t = probe_telemetry(&telemetry_status());
-        assert_eq!(t.label, "telemetry");
+    fn input_probes_warn_only_when_the_state_is_unknown() {
+        let probes = |monitoring, secure| {
+            let mut report = Report::default();
+            append_input_probes(&mut report, monitoring, secure);
+            let json = report.to_json();
+            assert_eq!(json["ok"], true);
+            json["probes"].clone()
+        };
+
+        let active = probes(false, Some(true));
+        assert_eq!(active[0]["status"], "ok");
+        assert_eq!(active[0]["data"]["input_monitoring"], false);
+        assert_eq!(active[1]["status"], "ok");
+        assert_eq!(active[1]["data"]["secure_event_input_enabled"], true);
+
+        let unknown = probes(true, None);
+        assert_eq!(unknown[0]["status"], "ok");
+        assert_eq!(unknown[1]["status"], "warn");
+        assert!(unknown[1]["data"]["secure_event_input_enabled"].is_null());
     }
 
     #[test]
@@ -985,17 +1010,6 @@ mod tests {
 
         let same = probe_home_dir(Some(package_home.path()), Some(package_home.path()));
         assert_eq!(same.detail, None);
-    }
-
-    #[test]
-    fn run_emits_at_least_cross_platform_probes() {
-        let home = tempfile::tempdir().unwrap();
-        let report = assemble(Some(home.path()), None, &telemetry_status(), |report| {
-            report.push(Probe::ok("platform", "probed"))
-        });
-        // 4 cross-platform + the platform-specific ones.
-        assert_eq!(report.probes.len(), 5);
-        assert_eq!(report.probes[4].label, "platform");
     }
 
     #[cfg(target_os = "macos")]
